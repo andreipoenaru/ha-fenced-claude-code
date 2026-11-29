@@ -1,0 +1,19 @@
+#!/bin/bash
+# Runs as Claude's user, started by run.sh after it dropped privileges, with
+# ttyd's command line as arguments. Starts the persistent tmux session (which
+# runs claude-session, and so Claude with Remote Control) right away, detached,
+# so Claude is available from the Claude app as soon as the app has started,
+# without anyone opening the terminal. Then it becomes ttyd, whose
+# `tmux new-session -A` attaches each browser to that session (or creates it
+# again if it ever ended).
+set -u
+SESSION="${CLAUDE_TMUX_SESSION:-claude}"
+
+if ! tmux -f /etc/tmux.conf has-session -t "${SESSION}" 2>/dev/null; then
+    # Detached sessions need a size; it changes to the browser's when one
+    # attaches.
+    tmux -f /etc/tmux.conf new-session -d -s "${SESSION}" -n claude -x 160 -y 48 \
+        /usr/local/bin/claude-session
+fi
+
+exec "$@"

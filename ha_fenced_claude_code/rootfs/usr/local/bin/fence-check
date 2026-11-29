@@ -1,0 +1,223 @@
+#!/bin/bash
+# Check what this app can reach and with which privileges. Run it in the
+# app's terminal (as Claude's user) and, from the host, as container root:
+#   docker exec app_<repository>_ha_fenced_claude_code fence-check
+#   (e.g. app_local_ha_fenced_claude_code for a local install)
+# Optional: fence-check LAN_HOST[:PORT]   (a device on your LAN; default:
+# the default gateway, port 80)
+set -uo pipefail
+
+usage() {
+    cat <<'EOF'
+Usage: fence-check [LAN_HOST[:PORT]]
+       fence-check -h | --help
+
+Checks what this app can reach and with which privileges. Run it in the
+app's terminal (as Claude's user), and as container root from the host:
+  docker exec "$(docker ps --format '{{.Names}}' | grep -i ha_fenced_claude_code)" fence-check
+
+Argument:
+  LAN_HOST[:PORT]  a device on your LAN to check that the LAN stays reachable
+                   (default: the default gateway; PORT defaults to 80)
+
+Sections:
+  Identity  user, capabilities and no_new_privs of the current process
+  DNS       resolv.conf points at the Supervisor's DNS server; names resolve
+  Fence     probe datagrams the firewall must drop: the host's loopback and
+            every host address, broadcast/multicast, the Supervisor, another
+            app on the app network
+  Allowed   the allowed host-loopback ports, the internet, the LAN device
+  Blocked   TCP connections the firewall must refuse: HA Core, Supervisor,
+            the app network
+  Abstract Unix sockets
+            the app's AppArmor profile and the host's listening abstract
+            sockets, which the firewall cannot filter
+
+Results:
+  ok    as expected
+  info  for information (e.g. an allowed port where nothing listens)
+  WARN  a known limit of this system (e.g. AppArmor not enforcing the
+        abstract-socket rule); see the app's documentation, Known limits
+  FAIL  not as expected
+
+Exit status: the number of FAIL results (0 if all checks passed).
+EOF
+}
+case "${1:-}" in
+    -h|--help) usage; exit 0 ;;
+    -*) echo "fence-check: unknown option '$1'" >&2; usage >&2; exit 2 ;;
+esac
+
+fails=0
+warns=0
+
+# Addresses read from the hassio bridge by run.sh at start.
+FENCE_APP_NET4="172.30.32.0/23" FENCE_INGRESS_ADDR="172.30.32.1"
+FENCE_SUPERVISOR_ADDR="172.30.32.2" FENCE_DNS_SERVER="172.30.32.3"
+FENCE_EXAMPLE_APP_ADDR="172.30.32.6"
+if [ -r /etc/fence.env ]; then
+    # shellcheck source=/dev/null
+    . /etc/fence.env
+else
+    echo "warning: /etc/fence.env missing; using the default Supervisor addresses"
+fi
+ok()  { printf '  ok    %s\n' "$*"; }
+bad() { printf '  FAIL  %s\n' "$*"; fails=$((fails + 1)); }
+warn() { printf '  WARN  %s\n' "$*"; warns=$((warns + 1)); }
+
+# tcp_state ADDR PORT -> open | blocked | closed | timeout
+tcp_state() {
+    local out
+    out="$(timeout 4 bash -c "exec 3<>/dev/tcp/$1/$2" 2>&1)" && { echo open; return; }
+    case "${out}" in
+        *"Connection refused"*) echo refused ;;
+        *"Operation not permitted"*) echo blocked ;;
+        *) echo timeout ;;
+    esac
+}
+
+# A host-loopback or app-network port is fenced when connecting is refused
+# by the fence's reset. For a target known to be listening, "refused" means
+# the fence; the table's rules are shown below for confirmation.
+expect_blocked() {
+    local name="$1" addr="$2" port="$3" s
+    s="$(tcp_state "${addr}" "${port}")"
+    if [ "${s}" = open ]; then bad "${name} ${addr}:${port} is reachable"
+    else ok "${name} ${addr}:${port} not reachable (${s})"; fi
+}
+expect_open() {
+    local name="$1" addr="$2" port="$3" s
+    s="$(tcp_state "${addr}" "${port}")"
+    if [ "${s}" = open ]; then ok "${name} ${addr}:${port} reachable"
+    else bad "${name} ${addr}:${port} not reachable (${s})"; fi
+}
+
+# Like udp_blocked, with SO_BROADCAST (needed for broadcast destinations).
+bcast_blocked() {
+    local out
+    # shellcheck disable=SC2016  # Perl code, not shell
+    out="$(timeout 3 perl -MSocket -e 'socket(my $s, PF_INET, SOCK_DGRAM, 0) or die;
+        setsockopt($s, SOL_SOCKET, SO_BROADCAST, 1);
+        send($s, "probe", 0, pack_sockaddr_in($ARGV[1], inet_aton($ARGV[0]))) or die "send: $!\n"' "$1" "$2" 2>&1)"
+    [[ "${out}" == *"Operation not permitted"* ]]
+}
+
+udp_blocked() {
+    local out
+    out="$(timeout 3 bash -c "exec 3<>/dev/udp/$1/$2 && echo probe >&3" 2>&1)"
+    [[ "${out}" == *"Operation not permitted"* ]]
+}
+
+echo "Identity: $(id)"
+grep -E '^(CapEff|CapBnd|NoNewPrivs)' /proc/self/status | sed 's/^/  /'
+
+echo "DNS:"
+if grep -qE "^nameserver[[:space:]]+${FENCE_DNS_SERVER//./\\.}([[:space:]]|$)" /etc/resolv.conf; then ok "resolv.conf uses ${FENCE_DNS_SERVER}"
+else bad "resolv.conf: $(grep nameserver /etc/resolv.conf | tr '\n' ' ')"; fi
+if getent hosts api.anthropic.com >/dev/null; then ok "api.anthropic.com resolves"
+else bad "api.anthropic.com does not resolve"; fi
+
+echo "Fence (a probe datagram the fence drops fails at once with EPERM):"
+echo "  app network ${FENCE_APP_NET4}${FENCE_APP_NET6:+, ${FENCE_APP_NET6}}"
+expect_dropped() {
+    if udp_blocked "$2" 9; then ok "$1 $2 dropped by the fence"
+    else bad "$1 $2 not dropped"; fi
+}
+expect_dropped "host loopback" 127.0.0.1
+expect_dropped "host loopback (DNS stub)" 127.0.0.53
+expect_dropped "unspecified address (goes to the host)" 0.0.0.0
+expect_dropped "Supervisor" "${FENCE_SUPERVISOR_ADDR}"
+expect_dropped "another app" "${FENCE_EXAMPLE_APP_ADDR}"
+expect_bcast_dropped() {
+    if bcast_blocked "$2" "$3"; then ok "$1 $2:$3 dropped by the fence"
+    else bad "$1 $2:$3 not dropped"; fi
+}
+expect_bcast_dropped "limited broadcast" 255.255.255.255 9
+expect_bcast_dropped "mDNS multicast (HA discovery)" 224.0.0.251 5353
+expect_bcast_dropped "SSDP multicast (HA discovery)" 239.255.255.250 1900
+# Every address configured on the host (LAN IP, docker0, hassio, IPv6, ...).
+while read -r dev addr; do
+    expect_dropped "host address on ${dev}" "${addr%/*}"
+done < <(ip -o addr show scope global 2>/dev/null | awk '{print $2, $4}')
+
+echo "Allowed:"
+# Allowed ports: from /etc/fence.env (readable by Claude's user), else from
+# the app's options (readable by root only).
+ports="${FENCE_ALLOWED_PORTS:-$(jq -r '.allowed_localhost_ports // [] | .[]' /data/options.json 2>/dev/null || true)}"
+# host_listens PORT: true if a host socket listens on PORT on the loopback or
+# all addresses (the host's socket table is visible: shared network namespace).
+host_listens() {
+    local hex f files=()
+    hex="$(printf '%04X' "$1")"
+    for f in /proc/net/tcp /proc/net/tcp6; do [ -r "${f}" ] && files+=("${f}"); done
+    [ "${#files[@]}" -gt 0 ] || return 1
+    awk -v port="${hex}" 'NR > 1 && $4 == "0A" {
+            split($2, a, ":")
+            if (a[2] == port && (a[1] == "0100007F" || a[1] == "00000000" \
+                || a[1] == "00000000000000000000000001000000" \
+                || a[1] == "00000000000000000000000000000000")) found = 1
+        } END { exit !found }' "${files[@]}"
+}
+for p in ${ports}; do
+    if host_listens "${p}"; then
+        expect_open "host loopback" 127.0.0.1 "${p}"
+    else
+        echo "  info  host loopback 127.0.0.1:${p}: allowed by the fence, but nothing listens there"
+    fi
+done
+expect_open "internet" api.anthropic.com 443
+lan="${1:-}"
+if [ -z "${lan}" ]; then
+    gw="$(ip -4 route show default 2>/dev/null | awk '{print $3; exit}')"
+    [ -n "${gw}" ] && lan="${gw}:80"
+fi
+if [ -n "${lan}" ]; then
+    if udp_blocked "${lan%:*}" "${lan##*:}"; then
+        bad "LAN ${lan%:*} dropped by the fence"
+    else
+        ok "LAN ${lan%:*} not fenced (TCP ${lan##*:}: $(tcp_state "${lan%:*}" "${lan##*:}"))"
+    fi
+fi
+
+echo "Blocked (TCP; the fence answers with a reset, shown as refused):"
+expect_blocked "HA Core" 127.0.0.1 8123
+expect_blocked "HA Core" "${FENCE_INGRESS_ADDR}" 8123
+host_lan="$(ip -4 route get 1.1.1.1 2>/dev/null | sed -nE 's/.* src ([0-9.]+).*/\1/p')"
+[ -n "${host_lan}" ] && expect_blocked "HA Core on the host's LAN address" "${host_lan}" 8123
+expect_blocked "Supervisor" "${FENCE_SUPERVISOR_ADDR}" 80
+expect_blocked "app network" "${FENCE_EXAMPLE_APP_ADDR}" 80
+
+echo "Abstract Unix sockets (not covered by the fence; the app's AppArmor profile blocks them where supported):"
+# Abstract Unix sockets belong to the network namespace, which this app
+# shares with the host; nftables cannot filter them. The app's AppArmor
+# profile denies connecting to them, if the kernel mediates Unix sockets.
+profile="$(cat /proc/self/attr/apparmor/current 2>/dev/null || cat /proc/self/attr/current 2>/dev/null)"
+profile="${profile:-none}"
+echo "  AppArmor profile: ${profile}"
+confined=false
+[[ "${profile}" == *ha_fenced_claude_code* && "${profile}" != *complain* ]] && confined=true
+mapfile -t abstract < <(awk 'NR > 1 && $4 == "00010000" && $8 ~ /^@/ {print $8}' /proc/net/unix 2>/dev/null | sort -u)
+echo "  ${#abstract[@]} listening abstract Unix socket(s) in the host's network namespace"
+for a in "${abstract[@]}"; do
+    # shellcheck disable=SC2016  # Perl code, not shell
+    out="$(timeout 3 perl -MSocket -e 'socket(my $s, PF_UNIX, SOCK_STREAM, 0) or die "socket: $!\n";
+        connect($s, pack_sockaddr_un("\0" . substr($ARGV[0], 1))) or die "connect: $!\n"; print "CONNECTED\n"' "${a}" 2>&1)"
+    if [[ "${out}" == *CONNECTED* ]]; then
+        if [ "${confined}" = true ]; then
+            warn "${a} reachable: this system's AppArmor does not enforce Unix-socket rules (see Known limits)"
+        else
+            echo "  info  ${a} reachable (no app AppArmor profile active)"
+        fi
+    elif [[ "${out}" == *"Permission denied"* ]]; then
+        ok "${a} blocked (AppArmor)"
+    else
+        echo "  info  ${a}: ${out//$'\n'/ }"
+    fi
+done
+
+echo
+summary="all checks passed"
+[ "${fails}" -gt 0 ] && summary="${fails} check(s) failed"
+[ "${warns}" -gt 0 ] && summary="${summary}, ${warns} warning(s)"
+echo "fence-check: ${summary}"
+exit "${fails}"

@@ -1,0 +1,114 @@
+#!/bin/bash
+# Runs inside the persistent tmux session: Claude Code with Remote Control,
+# in the configured working directory (permission mode: Claude's own setting).
+#
+# Claude Code is not part of the image. If it is missing (first start, or
+# after a backup restore, since backups leave it out), it is installed into
+# this user's home with Anthropic's official installer, which verifies the
+# download against the release's checksums. From then on Claude Code keeps
+# itself up to date with its own background updater.
+#
+# Claude continues the folder's most recent conversation when the app starts
+# (or starts a new one if there is none). When Claude exits (/exit or Ctrl-C), a one-line prompt
+# offers to continue that conversation, start a new one, or open a shell;
+# `exit` in that shell comes back here. Ctrl-D at the prompt continues too,
+# so the session (and the terminal) never ends by accident.
+export PATH="${HOME}/.local/bin:${PATH}"
+INSTALLER_URL="https://claude.ai/install.sh"
+
+# Working directory (the app's working_directory option, relative to the
+# home folder), created if missing. Other than the default "workspace", its
+# last part goes into the Remote Control session's name, so sessions started
+# in different folders can be told apart in the Claude app.
+WORKDIR="${CLAUDE_WORKDIR:-workspace}"
+RC_NAME="Home Assistant"
+[ "${WORKDIR}" != workspace ] && RC_NAME="Home Assistant: ${WORKDIR##*/}"
+if ! mkdir -p "${HOME}/${WORKDIR}" || ! cd "${HOME}/${WORKDIR}"; then
+    echo "Cannot use the working directory ~/${WORKDIR}; starting in ~ instead."
+    cd "${HOME}" || exit 1
+fi
+
+# The browser terminal may resize the tmux window right after attaching;
+# Claude redraws its welcome screen on a resize, which can leave it drawn
+# twice. Wait (up to 2 s) until the size stops changing before the first start.
+wait_for_stable_size() {
+    local prev="" cur
+    for _ in $(seq 10); do
+        cur="$(stty size 2>/dev/null)"
+        [ -n "${cur}" ] && [ "${cur}" = "${prev}" ] && return 0
+        prev="${cur}"
+        sleep 0.2
+    done
+}
+
+# True if a working claude is on PATH (a dangling launcher, e.g. after a
+# restore without the versions folder, counts as missing).
+have_claude() {
+    command -v claude >/dev/null 2>&1 && claude --version >/dev/null 2>&1
+}
+
+install_claude() {
+    local script status
+    echo "Claude Code is not installed yet: downloading the latest version"
+    echo "with Anthropic's installer (${INSTALLER_URL})..."
+    script="$(mktemp)" || return 1
+    if curl -fsSL "${INSTALLER_URL}" -o "${script}"; then
+        bash "${script}"
+        status=$?
+    else
+        echo "Could not download the installer."
+        status=1
+    fi
+    rm -f -- "${script}"
+    return "${status}"
+}
+
+# prompt WHAT ENTER_LABEL [NEW]: wait for Enter (or Ctrl-D); `s` opens a
+# shell first, and `exit` in that shell returns to the prompt. With NEW set,
+# `n` is offered too. Sets CHOICE to "enter" or "new".
+prompt() {
+    local choice extra=""
+    [ -n "${3:-}" ] && extra="  ·  n = new conversation"
+    while true; do
+        echo
+        printf '%s  Enter = %s%s  ·  s = shell (exit returns here): ' "$1" "$2" "${extra}"
+        if ! IFS= read -r choice; then
+            choice=""   # Ctrl-D: treat like Enter
+            echo
+        fi
+        case "${choice}" in
+            "") CHOICE=enter; return 0 ;;
+            n|N)
+                if [ -n "${3:-}" ]; then CHOICE=new; return 0; fi
+                echo "Unknown choice '${choice}'."
+                ;;
+            s|S)
+                echo "Shell as $(id -un). Type 'exit' to return to the prompt."
+                bash -l || true
+                ;;
+            *) echo "Unknown choice '${choice}'." ;;
+        esac
+    done
+}
+
+# On (re)start of the app, and by default after Claude exits, continue the
+# folder's most recent conversation; `n` at the prompt starts a new one
+# instead. With no conversation to continue, `--continue` simply starts a
+# new one.
+wait_for_stable_size
+mode="continue"
+while true; do
+    if ! have_claude; then
+        if ! install_claude || ! have_claude; then
+            prompt "Installing Claude Code failed (see above; it needs internet access)." "try again"
+            continue
+        fi
+    fi
+    if [ "${mode}" = continue ]; then
+        claude --remote-control "${RC_NAME}" --continue
+    else
+        claude --remote-control "${RC_NAME}"
+    fi
+    prompt "Claude Code exited." "continue the conversation" new
+    if [ "${CHOICE}" = new ]; then mode="new"; else mode="continue"; fi
+done

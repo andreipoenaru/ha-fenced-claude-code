@@ -1,0 +1,17 @@
+---
+configuration:
+  allowed_localhost_ports:
+    name: Allowed host-loopback ports
+    description: >-
+      TCP ports on the host's loopback (127.0.0.1 and ::1) that Claude may
+      reach, for example ha-mcp's port (9584 by default). Every other address
+      and port of the host stays blocked, including Home Assistant Core's API.
+      With more than one port this box may show empty; use "Edit in YAML".
+  working_directory:
+    name: Working directory
+    description: >-
+      Folder Claude Code starts in, relative to Claude's home folder
+      (/data/home), for example "workspace" (the default) or
+      "projects/my-repo" for a cloned Git repository. It is created if
+      missing. Other than "workspace", its last part is added to the Remote
+      Control session's name.

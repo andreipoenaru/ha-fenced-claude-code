@@ -1,0 +1,56 @@
+---
+name: Lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  lint:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: ShellCheck
+        run: |
+          shellcheck \
+            ha_fenced_claude_code/rootfs/usr/local/bin/* \
+            tests/*.sh
+
+      - name: Hadolint
+        uses: hadolint/hadolint-action@v3.1.0
+        with:
+          dockerfile: ha_fenced_claude_code/Dockerfile
+          failure-threshold: warning
+
+      - name: Home Assistant app linter
+        uses: frenck/action-addon-linter@v2
+        with:
+          path: ./ha_fenced_claude_code
+
+      - name: ingress_port and slug match the scripts
+        run: |
+          cfg="$(yq '.ingress_port' ha_fenced_claude_code/config.yaml)"
+          grep -q "^INGRESS_PORT=\"${cfg}\"" ha_fenced_claude_code/rootfs/usr/local/bin/run.sh
+          grep -q "^INGRESS_PORT=\"\${FENCE_INGRESS_PORT:-${cfg}}\"" ha_fenced_claude_code/rootfs/usr/local/bin/fence-firewall.sh
+          slug="$(yq '.slug' ha_fenced_claude_code/config.yaml)"
+          grep -q "^APP_SLUG=\"${slug}\"" ha_fenced_claude_code/rootfs/usr/local/bin/run.sh
+
+  test:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Build image
+        run: tests/build-local.sh
+
+      - name: Fence and startup test
+        run: sudo IMAGE=ha-fenced-claude-code:local tests/fence-test.sh
+
+      - name: Claude Code install and self-update test
+        run: IMAGE=ha-fenced-claude-code:local tests/install-test.sh

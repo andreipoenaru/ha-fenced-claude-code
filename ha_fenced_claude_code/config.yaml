@@ -1,0 +1,56 @@
+---
+name: HA Fenced Claude Code
+version: "0.1.0"
+slug: ha_fenced_claude_code
+description: >-
+  Claude Code in a fenced container. It reaches Home Assistant only through
+  ha-mcp on the host's loopback; every other app is blocked.
+url: https://github.com/andreipoenaru/ha-fenced-claude-code
+image: ghcr.io/andreipoenaru/{arch}-ha-fenced-claude-code
+arch:
+  - amd64
+  - aarch64
+startup: application
+boot: auto
+init: false
+
+# ha-mcp listens only on the host's loopback (127.0.0.1:9584).
+host_network: true
+# Only to load the app's nftables table at start; dropped before ttyd runs.
+privileged:
+  - NET_ADMIN
+
+# No Supervisor, Core, auth or Docker access, and no shared folders (no `map`).
+hassio_api: false
+homeassistant_api: false
+auth_api: false
+docker_api: false
+full_access: false
+
+# Sidebar terminal, admins only (enforced from HA Core 2026.11.0).
+# On the host network, ttyd binds only to 172.30.32.1 (hassio) at this port.
+ingress: true
+ingress_port: 28417
+panel_icon: mdi:shield-lock-outline
+panel_title: Claude Code
+panel_admin: true
+
+# Backups keep Claude's login, settings, MCP config and history, but not
+# Claude Code itself (~400 MB per version): it is downloaded again on the
+# first start after a restore.
+backup_exclude:
+  - home/.local/share/claude
+  - home/.local/state/claude
+  - home/.claude/downloads
+  - home/.cache
+  - home/.npm
+  - home/.claude/shell-snapshots
+  - home/.claude/statsig
+
+options:
+  allowed_localhost_ports: []
+  working_directory: workspace
+schema:
+  allowed_localhost_ports:
+    - port
+  working_directory: "match(^[A-Za-z0-9_][A-Za-z0-9._-]*(/[A-Za-z0-9_][A-Za-z0-9._-]*)*$)"
