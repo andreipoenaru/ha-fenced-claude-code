@@ -2,6 +2,8 @@
 # BUILD_FROM (by default HA's Alpine base image), so this file deliberately
 # uses its own argument, which only local test builds override.
 ARG BASE_IMAGE=docker.io/library/debian:trixie-slim
+# The tag is in BASE_IMAGE, which hadolint cannot see through.
+# hadolint ignore=DL3006
 FROM ${BASE_IMAGE}
 
 LABEL org.opencontainers.image.title="HA Fenced Claude Code" \
@@ -43,7 +45,7 @@ RUN case "$(dpkg --print-architecture)" in \
 RUN groupadd --gid "${CLAUDE_UID}" claude \
     && useradd --uid "${CLAUDE_UID}" --gid claude --home-dir /data/home \
         --no-create-home --shell /bin/bash claude \
-    && find / -xdev -perm /6000 -type f -exec chmod a-s {} + || true
+    && { find / -xdev -perm /6000 -type f -exec chmod a-s {} + || true; }
 
 COPY rootfs/ /
 RUN chmod 0755 /usr/local/bin/run.sh /usr/local/bin/fence-firewall.sh \
