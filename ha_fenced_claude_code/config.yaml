@@ -10,8 +10,6 @@ image: ghcr.io/andreipoenaru/{arch}-ha-fenced-claude-code
 arch:
   - amd64
   - aarch64
-startup: application
-boot: auto
 init: false
 
 # ha-mcp listens only on the host's loopback (127.0.0.1:9584).
@@ -20,20 +18,18 @@ host_network: true
 privileged:
   - NET_ADMIN
 
-# No Supervisor, Core, auth or Docker access, and no shared folders (no `map`).
-hassio_api: false
-homeassistant_api: false
-auth_api: false
-docker_api: false
-full_access: false
+# No Supervisor, Core, auth or Docker API access, no full access and no
+# shared folders (no `map`): these are Home Assistant's defaults, so the
+# hassio_api, homeassistant_api, auth_api, docker_api and full_access keys
+# are left out (the app linter rejects keys that repeat a default).
 
-# Sidebar terminal, admins only (enforced from HA Core 2026.11.0).
+# Sidebar terminal, admins only (enforced from HA Core 2026.11.0):
+# panel_admin defaults to true, so it is left out.
 # On the host network, ttyd binds only to 172.30.32.1 (hassio) at this port.
 ingress: true
 ingress_port: 28417
 panel_icon: mdi:shield-lock-outline
 panel_title: Claude Code
-panel_admin: true
 
 # Backups keep Claude's login, settings, MCP config and history, but not
 # Claude Code itself (~400 MB per version): it is downloaded again on the
